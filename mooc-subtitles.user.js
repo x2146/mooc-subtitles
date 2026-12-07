@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         中国大学MOOC · 中英字幕导出
 // @namespace    local.icourse.subtitles
-// @version      1.1.0
+// @version      1.2.0
 // @homepageURL  https://github.com/x2146/mooc-subtitles
 // @updateURL    https://raw.githubusercontent.com/x2146/mooc-subtitles/main/mooc-subtitles.user.js
 // @downloadURL  https://raw.githubusercontent.com/x2146/mooc-subtitles/main/mooc-subtitles.user.js
@@ -116,7 +116,7 @@
   class AlignmentError extends Error {}
 
   // Chat Completions can frame one model token across several network chunks.
-  async function readCompletion(stream, headers, onText) {
+  async function readCompletion(stream, headers, onMessage) {
     const reader = stream.getReader();
     const decoder = new TextDecoder();
     let pending = '', data = [], done = false, stopped = false;
@@ -131,7 +131,7 @@
       if (packet.error) throw Error('翻译服务返回错误，请检查模型与 API 设置。');
       const choice = packet.choices?.[0];
       checkFinish(choice);
-      if (typeof choice?.delta?.content === 'string') onText(choice.delta.content);
+      if (choice?.delta) onMessage(choice.delta);
       if (choice?.finish_reason === 'stop') stopped = true;
     }
 
@@ -153,7 +153,7 @@
         }
         if (chunk.done) break;
       }
-      if (json) onText(completionText(pending));
+      if (json) onMessage(completionMessage(pending));
       else {
         if (pending) line(pending.trimEnd());
         event();
@@ -170,21 +170,21 @@
       throw Error('模型提前停止，请检查服务商限制。');
   }
 
-  function completionText(raw) {
+  function completionMessage(raw) {
     const choice = JSON.parse(raw).choices?.[0];
     checkFinish(choice);
     if (typeof choice?.message?.content !== 'string') throw Error('接口未返回译文，请检查模型与 API 设置。');
-    return choice.message.content;
+    return choice.message;
   }
 
-  async function requestTranslation(config, messages, onText) {
+  async function requestTranslation(config, messages, onMessage) {
     const options = {
       method: 'POST', headers: {'Content-Type': 'application/json', ...(config.key ? {Authorization: 'Bearer ' + config.key} : {})},
       data: JSON.stringify({model: config.model, messages, stream: config.stream,
         ...(config.effort ? {reasoning_effort: config.effort} : {})})
     };
     if (!config.stream) {
-      onText(completionText(await remote(config.url, options)));
+      onMessage(completionMessage(await remote(config.url, options)));
       return;
     }
     // Chrome Tampermonkey exposes the Fetch reader on loadstart in stream mode.
@@ -206,7 +206,7 @@
         }
         if (reading || !response.response?.getReader) return;
         reading = true;
-        readCompletion(response.response, response.responseHeaders || '', text => { if (active) onText(text); })
+        readCompletion(response.response, response.responseHeaders || '', message => { if (active) onMessage(message); })
           .then(() => { clearTimeout(timeout); active = false; resolve(); }, fail);
       }
       request = GM_xmlhttpRequest({...options, url: config.url, anonymous: true, redirect: 'error',
@@ -241,6 +241,58 @@
     return parts;
   }
 
+  // Some compatible providers put a leading <think> block in content. Keep
+  // only a possible delimiter suffix between chunks so both panes update live.
+  function modelOutput(onText, onThought) {
+    let mode = 'prefix', buffer = '';
+    function content(text) {
+      if (mode === 'answer') { onText(text); return; }
+      buffer += text;
+      if (mode === 'prefix') {
+        const prefix = buffer.trimStart();
+        if ('<think>'.startsWith(prefix) && prefix !== '<think>') return;
+        if (!prefix.startsWith('<think>')) {
+          mode = 'answer';
+          onText(buffer);
+          buffer = '';
+          return;
+        }
+        mode = 'thought';
+        buffer = prefix.slice(7);
+      }
+      const close = '</think>';
+      const end = buffer.indexOf(close);
+      if (end >= 0) {
+        onThought(buffer.slice(0, end));
+        mode = 'answer';
+        onText(buffer.slice(end + close.length));
+        buffer = '';
+        return;
+      }
+      let keep = Math.min(close.length - 1, buffer.length);
+      while (keep && !buffer.endsWith(close.slice(0, keep))) keep--;
+      onThought(buffer.slice(0, buffer.length - keep));
+      buffer = buffer.slice(buffer.length - keep);
+    }
+    return {
+      message(part) {
+        const thought = part.reasoning_content || part.reasoning;
+        if (typeof thought === 'string' && thought) onThought(thought);
+        else if (Array.isArray(part.reasoning_details)) {
+          for (const detail of part.reasoning_details) {
+            const text = detail?.summary || detail?.text;
+            if (typeof text === 'string') onThought(text);
+          }
+        }
+        if (typeof part.content === 'string' && part.content) content(part.content);
+      },
+      finish() {
+        if (mode === 'thought') throw new AlignmentError('模型尚未结束思考内容。');
+        if (buffer) onText(buffer);
+      }
+    };
+  }
+
   // Each model line is a complete range. English always comes from the original track.
   async function translateRange(config, cues, start, end, emit) {
     const input = cues.slice(start, end).map((text, i) => [start + i + 1, text]);
@@ -263,22 +315,28 @@
       pairs.push(pair);
       emit(pair);
     }
-    await requestTranslation(config, messages, text => {
+    const output = modelOutput(text => {
+      if (!text) return;
+      appendOutput('answer', text);
       const lines = (pending + text).split('\n');
       pending = lines.pop();
       lines.forEach(row);
-    });
+    }, text => { if (text) appendOutput('thought', text); });
+    await requestTranslation(config, messages, output.message);
+    output.finish();
+    setPhase('校验译文');
     row(pending);
     if (next !== end + 1) throw new AlignmentError('模型未翻译完本批字幕。');
     return pairs;
   }
 
   const translated = new Map();
-  async function translate(lesson, cues, config, progress) {
+  async function translate(lesson, cues, config) {
     const segments = new Intl.Segmenter('en', {granularity: 'sentence'});
     const lines = cues.flatMap(cue => Array.from(segments.segment(cue), part => part.segment.trim()));
     const parts = batches(lines);
     const cacheKey = (start, end) => JSON.stringify([config.url, config.model, config.effort, lesson.unit, start, end]);
+    let batchLabel;
     async function range(start, end, canSplit) {
       const key = cacheKey(start, end);
       const mid = start + Math.ceil((end - start) / 2);
@@ -293,8 +351,13 @@
       const view = previewBatch();
       try {
         let pairs = translated.get(key);
-        if (pairs) pairs.forEach(view.append);
-        else {
+        el('batch').textContent = batchLabel + (canSplit ? '' : ' · 分段重译') + ' · 原文片段 ' + (start + 1) + '–' + end;
+        clearOutput();
+        if (pairs) {
+          setPhase('读取已校验的缓存');
+          pairs.forEach(view.append);
+        } else {
+          setPhase(config.stream ? '等待模型响应' : '等待模型完整响应');
           pairs = await translateRange(config, lines, start, end, view.append);
           translated.set(key, pairs);
         }
@@ -302,13 +365,12 @@
       } catch (error) {
         view.remove();
         if (!(error instanceof AlignmentError) || !canSplit || end - start < 2) throw error;
-        progress('正在分段重译 · ' + lesson.title);
         return split();
       }
     }
     const output = [];
     for (const [i, part] of parts.entries()) {
-      progress(lesson.title + ' · 第 ' + (i + 1) + ' / ' + parts.length + ' 批');
+      batchLabel = '第 ' + (i + 1) + ' / ' + parts.length + ' 批';
       const pairs = await range(part.start, part.end, true);
       output.push(...pairs.map(pair => pair.join('\n')));
     }
@@ -341,7 +403,7 @@
       overscroll-behavior:contain;background:#fffefa;border:1px solid #d7ded7;border-radius:18px;
       box-shadow:0 12px 48px #18332a22;margin-bottom:10px;padding:22px;animation:appear .16s ease-out}
     @keyframes appear{from{opacity:0;transform:translateY(5px)}}
-    header,.setting,.actions,.preview-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+    header,.setting,.actions,.phase-line{display:flex;align-items:center;justify-content:space-between;gap:10px}
     h2,h3,p{margin:0}h2{font-size:23px;letter-spacing:-.04em;font-weight:650}h3{font-size:14px}
     .quiet,summary,label,.setting{font-size:13px}.quiet{color:#486257;padding:5px 2px}.quiet:hover,summary:hover{color:#165737;text-decoration:underline}
     header{margin-bottom:16px}.field{display:grid;gap:4px;margin:10px 0}
@@ -356,7 +418,18 @@
     #toggle{display:block;margin-left:auto;border-radius:24px;padding:10px 20px;box-shadow:0 3px 14px #172d241f}
     .actions{justify-content:flex-start;gap:16px;margin-top:5px;flex-wrap:wrap}
     #status:not(:empty){margin-top:8px}#status[data-error]{color:#9a352d}
-    #preview{margin-top:16px;border-top:1px solid #dce2db;padding-top:12px}
+    dialog{width:min(660px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;
+      padding:20px clamp(16px,4vw,30px);border:1px solid #cbd4cd;border-radius:16px;background:#fffefa;
+      color:inherit;font:inherit;box-shadow:0 16px 64px #172d242d;overscroll-behavior:contain}
+    dialog::backdrop{background:#12271f52}
+    dialog header{border-bottom:1px solid #dce2db;padding-bottom:12px;margin:0}
+    #phase{font-size:20px;font-weight:650;color:#215e49;overflow-wrap:anywhere}#phase[data-error]{color:#9a352d}
+    .phase-line{margin-top:15px}.phase-line time{font-variant-numeric:tabular-nums;color:#55685e;white-space:nowrap}
+    #context,#batch{overflow-wrap:anywhere}#batch{color:#55685e;font-size:13px}
+    dialog section{margin-top:16px}.stream-text{margin:5px 0 0;background:#f3f5ef;padding:8px 11px;border-radius:6px;
+      white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;font-family:inherit;font-size:13px;
+      max-height:16dvh;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
+    .stream-text:empty::before{content:attr(data-empty);color:#56685e}#feed:empty::before{content:"等待完整句对";color:#56685e;font-size:13px}
     #feed{max-height:min(250px,30dvh);overflow:auto;overscroll-behavior:contain;margin-top:6px;scrollbar-width:thin}
     #feed h4{margin:8px 0;font-size:12px;color:#52685b;font-weight:600}
     .pair{padding:8px 0;overflow-wrap:anywhere}.pair p:first-child{font:16px/1.4 Georgia,"Times New Roman",serif}
@@ -385,15 +458,61 @@
     <button id="both" class="primary">翻译并导出 TXT</button>
     <div class="actions"><button id="original" class="quiet">导出英文 TXT</button><button id="srt" class="quiet" hidden>下载英文 SRT</button></div>
     <p id="status" role="status"></p>
-    <section id="preview" hidden><div class="preview-head"><h3>译文预览</h3></div>
+    <button class="quiet" id="reopen" hidden>查看翻译过程</button>
+  </aside>
+  <dialog id="monitor" aria-labelledby="monitor-title">
+    <header><h2 id="monitor-title">翻译过程</h2><button class="quiet" id="minimize" autofocus>收起</button></header>
+    <div class="phase-line"><p id="phase" role="status"></p><time id="elapsed" aria-label="已用时间"></time></div><p id="context"></p><p id="batch"></p>
+    <section><h3>模型思考</h3><pre id="thought" class="stream-text" data-empty="本次请求暂无可显示的思考内容"></pre></section>
+    <section><h3>模型实时输出</h3><pre id="answer" class="stream-text" data-empty="本次请求暂无译文输出"></pre></section>
+    <section><h3>中英逐句对照</h3>
       <div id="feed" tabindex="0" role="region" aria-label="中英逐句对照"></div>
     </section>
-  </aside><button id="toggle" aria-expanded="false" aria-controls="panel">慕课字幕</button>`;
+  </dialog><button id="toggle" aria-expanded="false" aria-controls="panel">慕课字幕</button>`;
   const el = id => ui.getElementById(id);
   const panel = el('panel');
   function status(message, error = false) {
     el('status').textContent = message;
     el('status').toggleAttribute('data-error', error);
+  }
+
+  const monitor = el('monitor');
+  el('reopen').onclick = () => monitor.showModal();
+  el('minimize').onclick = () => monitor.close();
+  monitor.addEventListener('close', () => { el('reopen').focus(); });
+
+  function setPhase(message, error = false) {
+    const phase = el('phase');
+    if (phase.textContent !== message) {
+      phase.textContent = message;
+      status(message, error);
+    }
+    phase.toggleAttribute('data-error', error);
+  }
+  let elapsedTimer;
+  function startMonitor() {
+    el('feed').replaceChildren();
+    el('reopen').hidden = false;
+    const started = performance.now();
+    function tick() {
+      const seconds = Math.floor((performance.now() - started) / 1000);
+      el('elapsed').textContent = '用时 ' + Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0');
+    }
+    tick();
+    elapsedTimer = setInterval(tick, 1000);
+    monitor.showModal();
+  }
+  function clearOutput() {
+    el('thought').replaceChildren();
+    el('answer').replaceChildren();
+  }
+  function appendOutput(id, text) {
+    const pane = el(id);
+    setPhase(id === 'thought' ? '正在接收模型思考' : '正在生成译文');
+    const follow = pane.scrollHeight - pane.clientHeight - pane.scrollTop < 24;
+    if (!pane.firstChild) pane.append(document.createTextNode(''));
+    pane.firstChild.appendData(text);
+    if (follow) pane.scrollTop = pane.scrollHeight;
   }
 
   function appendPreview(parent, node) {
@@ -468,12 +587,16 @@
       try { llm = config(); }
       catch (error) { el('settings').open = true; throw error; }
       el('settings').open = false;
+      startMonitor();
     }
-    el('preview').hidden = !bilingual;
-    el('feed').replaceChildren();
     const sections = [];
-    for (const lesson of lessons) {
-      status('正在读取 ' + lesson.title);
+    for (const [index, lesson] of lessons.entries()) {
+      if (bilingual) {
+        clearOutput();
+        el('context').textContent = '第 ' + (index + 1) + ' / ' + lessons.length + ' 节 · ' + lesson.title;
+        el('batch').textContent = '';
+        setPhase('正在读取英文字幕');
+      } else status('正在读取 ' + lesson.title);
       try {
         const {cues} = await english(lesson);
         if (bilingual) {
@@ -481,20 +604,23 @@
           title.textContent = lesson.title;
           appendPreview(el('feed'), title);
         }
-        const body = bilingual ? await translate(lesson, cues, llm, status) : cues.join(' ');
+        const body = bilingual ? await translate(lesson, cues, llm) : cues.join(' ');
         sections.push(lesson.title + '\n\n' + body);
       } catch (error) {
         throw Error(lesson.title + '：' + error.message);
       }
     }
     const name = unit === 'all' ? selected.name : lessons[0].title;
+    if (bilingual) setPhase('正在导出 TXT');
     download(name + (bilingual ? ' 中英逐句对照' : ' 英文原文'), sections.join('\n\n\n'));
-    status('已导出 ' + sections.length + ' 节课。');
+    const result = '已导出 ' + sections.length + ' 节课。';
+    if (bilingual) setPhase(result);
+    else status(result);
   }
   async function action(task) {
     if (busy) return;
     busy = true;
-    const controls = panel.querySelectorAll('button,select,input');
+    const controls = panel.querySelectorAll('button:not(#reopen),select,input');
     controls.forEach(control => { control.disabled = true; });
     try { await task(); }
     catch (error) { status(error.message || '操作失败，请重试。', true); }
@@ -519,6 +645,15 @@
   });
   el('reload').onclick = () => action(load);
   el('original').onclick = () => action(() => run(false));
-  el('both').onclick = () => action(() => run(true));
+  el('both').onclick = () => action(async () => {
+    try { await run(true); }
+    catch (error) {
+      if (elapsedTimer !== undefined) setPhase('翻译失败 · ' + error.message, true);
+      throw error;
+    } finally {
+      clearInterval(elapsedTimer);
+      elapsedTimer = undefined;
+    }
+  });
   el('save').onclick = () => action(() => { GM_setValue('translator', config()); status('翻译设置已保存。'); });
 })();
