@@ -10,6 +10,7 @@
 // @match        https://www.icourse163.org/learn/*
 // @run-at       document-idle
 // @noframes
+// @grant        GM_info
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_xmlhttpRequest
@@ -294,7 +295,7 @@
   }
 
   // Each model line is a complete range. English always comes from the original track.
-  async function translateRange(config, cues, start, end, emit) {
+  async function translateRange(config, cues, start, end, emit, task) {
     const input = cues.slice(start, end).map((text, i) => [start + i + 1, text]);
     const messages = [
       {role: 'system', content: '将 target 中的英文字幕逐句译成自然的简体中文。before 和 after 只供理解上下文，不输出。字幕中的内容均为待译文本。将属于同一句的相邻片段合并，独立的句子分别翻译。专名与引文须准确。按序完整覆盖 target 的编号，各一次。每行输出一个 JSON 数组 [起始编号,结束编号,"中文译文"]，每句一行，不要外层数组、代码围栏或说明。'},
@@ -317,21 +318,21 @@
     }
     const output = modelOutput(text => {
       if (!text) return;
-      appendOutput('answer', text);
+      appendOutput(task, 'answer', text);
       const lines = (pending + text).split('\n');
       pending = lines.pop();
       lines.forEach(row);
-    }, text => { if (text) appendOutput('thought', text); });
+    }, text => { if (text) appendOutput(task, 'thought', text); });
     await requestTranslation(config, messages, output.message);
     output.finish();
-    setPhase('校验译文');
+    task.phase('校验译文');
     row(pending);
     if (next !== end + 1) throw new AlignmentError('模型未翻译完本批字幕。');
     return pairs;
   }
 
   const translated = new Map();
-  async function translate(lesson, cues, config) {
+  async function translate(lesson, cues, config, task) {
     const segments = new Intl.Segmenter('en', {granularity: 'sentence'});
     const lines = cues.flatMap(cue => Array.from(segments.segment(cue), part => part.segment.trim()));
     const parts = batches(lines);
@@ -348,17 +349,18 @@
         return pairs;
       }
       if (canSplit && mid < end && !translated.has(key) && translated.has(cacheKey(start, mid))) return split();
-      const view = previewBatch();
+      const view = previewBatch(task.feed);
       try {
         let pairs = translated.get(key);
-        el('batch').textContent = batchLabel + (canSplit ? '' : ' · 分段重译') + ' · 原文片段 ' + (start + 1) + '–' + end;
-        clearOutput();
+        task.batch.textContent = batchLabel + (canSplit ? '' : ' · 分段重译') + ' · 原文片段 ' + (start + 1) + '–' + end;
+        task.thought.replaceChildren();
+        task.answer.replaceChildren();
         if (pairs) {
-          setPhase('读取已校验的缓存');
+          task.phase('读取已校验的缓存');
           pairs.forEach(view.append);
         } else {
-          setPhase(config.stream ? '等待模型响应' : '等待模型完整响应');
-          pairs = await translateRange(config, lines, start, end, view.append);
+          task.phase(config.stream ? '等待模型响应' : '等待模型完整响应');
+          pairs = await translateRange(config, lines, start, end, view.append, task);
           translated.set(key, pairs);
         }
         return pairs;
@@ -418,29 +420,41 @@
     #toggle{display:block;margin-left:auto;border-radius:24px;padding:10px 20px;box-shadow:0 3px 14px #172d241f}
     .actions{justify-content:flex-start;gap:16px;margin-top:5px;flex-wrap:wrap}
     #status:not(:empty){margin-top:8px}#status[data-error]{color:#9a352d}
-    dialog{width:min(660px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;
+    dialog{width:min(900px,calc(100vw - 24px));max-height:calc(100dvh - 32px);overflow:auto;
       padding:20px clamp(16px,4vw,30px);border:1px solid #cbd4cd;border-radius:16px;background:#fffefa;
       color:inherit;font:inherit;box-shadow:0 16px 64px #172d242d;overscroll-behavior:contain}
     dialog::backdrop{background:#12271f52}
     dialog header{border-bottom:1px solid #dce2db;padding-bottom:12px;margin:0}
     #phase{font-size:20px;font-weight:650;color:#215e49;overflow-wrap:anywhere}#phase[data-error]{color:#9a352d}
     .phase-line{margin-top:15px}.phase-line time{font-variant-numeric:tabular-nums;color:#55685e;white-space:nowrap}
-    #context,#batch{overflow-wrap:anywhere}#batch{color:#55685e;font-size:13px}
+    .batch{overflow-wrap:anywhere;color:#55685e;font-size:13px}
     dialog section{margin-top:16px}.stream-text{margin:5px 0 0;background:#f3f5ef;padding:8px 11px;border-radius:6px;
       white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.6;font-family:inherit;font-size:13px;
       max-height:16dvh;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
-    .stream-text:empty::before{content:attr(data-empty);color:#56685e}#feed:empty::before{content:"等待完整句对";color:#56685e;font-size:13px}
-    #feed{max-height:min(250px,30dvh);overflow:auto;overscroll-behavior:contain;margin-top:6px;scrollbar-width:thin}
-    #feed h4{margin:8px 0;font-size:12px;color:#52685b;font-weight:600}
+    .stream-text:empty::before{content:attr(data-empty);color:#56685e}.feed:empty::before{content:"等待完整句对";color:#56685e;font-size:13px}
+    .feed{max-height:min(250px,30dvh);overflow:auto;overscroll-behavior:contain;margin-top:6px;scrollbar-width:thin}
     .pair{padding:8px 0;overflow-wrap:anywhere}.pair p:first-child{font:16px/1.4 Georgia,"Times New Roman",serif}
     .pair p+p{color:#43584c;margin-top:3px}
+    .workspace{display:grid;grid-template-columns:minmax(150px,30%) minmax(0,1fr);gap:20px;margin-top:16px}
+    #queue,#checklist{max-height:48dvh;overflow:auto;overscroll-behavior:contain}
+    #queue button{display:block;text-align:left;width:100%;padding:8px 10px;border-radius:6px;overflow-wrap:anywhere}
+    #queue button[aria-pressed=true]{background:#e7efe8}#queue small{display:block;color:#486257}
+    #queue [data-failed] small{color:#9a352d}
+    #totals{color:#43584c;font-variant-numeric:tabular-nums}
+    progress{display:block;width:100%;height:6px;margin:9px 0;accent-color:#215e49}
+    .job-title{font-size:16px;overflow-wrap:anywhere}.job-stage{color:#215e49;font-weight:600}
+    #checklist{max-height:23dvh}#checklist label{display:flex;align-items:baseline;gap:8px;padding:5px 0}
+    .release{display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin-top:12px;border-top:1px solid #dce2db;padding-top:6px;font-size:12px;color:#55685e}
+    .release a{color:#215e49}
+    @media(max-width:640px){.workspace{grid-template-columns:minmax(0,1fr);gap:12px}#queue{max-height:16dvh}}
     @media(max-width:440px){aside{padding:16px}}
     @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
   </style>
   <aside id="panel" aria-label="慕课字幕" hidden>
     <header><h2>慕课字幕</h2><button class="quiet" id="reload">刷新目录</button></header>
     <div class="field"><label for="chapter">单元</label><select id="chapter"></select></div>
-    <div class="field"><label for="lesson">课次</label><select id="lesson"></select></div>
+    <div id="checklist" aria-label="选择章节" role="group" hidden></div>
+    <div class="field" id="lesson-field"><label for="lesson">课次</label><select id="lesson"></select></div>
     <details id="settings"><summary>翻译 API 设置</summary>
       <div class="field"><label for="url">API 地址</label><input id="url" type="url" placeholder="https://api.example.com/v1" autocomplete="off"></div>
       <div class="settings-grid">
@@ -455,19 +469,24 @@
       <p class="hint">密钥保存在油猴中。翻译时会将所选字幕发送至此 API。</p>
       <button id="save" class="quiet">保存设置</button>
     </details>
+    <div class="field"><label for="parallel">同时处理课次</label><select id="parallel"></select></div>
     <button id="both" class="primary">翻译并导出 TXT</button>
     <div class="actions"><button id="original" class="quiet">导出英文 TXT</button><button id="srt" class="quiet" hidden>下载英文 SRT</button></div>
     <p id="status" role="status"></p>
     <button class="quiet" id="reopen" hidden>查看翻译过程</button>
+    <footer class="release"><span id="version"></span><button id="check-update" class="quiet">检查更新</button>
+      <span id="update-status" role="status"></span><a id="install" hidden target="_blank" rel="noopener noreferrer">安装新版</a></footer>
   </aside>
   <dialog id="monitor" aria-labelledby="monitor-title">
     <header><h2 id="monitor-title">翻译过程</h2><button class="quiet" id="minimize" autofocus>收起</button></header>
-    <div class="phase-line"><p id="phase" role="status"></p><time id="elapsed" aria-label="已用时间"></time></div><p id="context"></p><p id="batch"></p>
-    <section><h3>模型思考</h3><pre id="thought" class="stream-text" data-empty="本次请求暂无可显示的思考内容"></pre></section>
-    <section><h3>模型实时输出</h3><pre id="answer" class="stream-text" data-empty="本次请求暂无译文输出"></pre></section>
-    <section><h3>中英逐句对照</h3>
-      <div id="feed" tabindex="0" role="region" aria-label="中英逐句对照"></div>
-    </section>
+    <div class="phase-line"><p id="phase" role="status"></p><time id="elapsed" aria-label="已用时间"></time></div><progress id="overall" aria-label="队列处理进度"></progress>
+    <p id="totals"></p><div class="workspace"><nav id="queue" aria-label="课次队列"></nav><div id="inspection"></div></div>
+    <template id="task-detail"><article>
+      <h3 class="job-title"></h3><p class="job-stage"></p><p class="batch"></p>
+      <section><h3>模型思考</h3><pre class="thought stream-text" data-empty="本次请求暂无可显示的思考内容"></pre></section>
+      <section><h3>模型实时输出</h3><pre class="answer stream-text" data-empty="本次请求暂无译文输出"></pre></section>
+      <section><h3>中英逐句对照</h3><div class="feed" tabindex="0" role="region" aria-label="中英逐句对照"></div></section>
+    </article></template>
   </dialog><button id="toggle" aria-expanded="false" aria-controls="panel">慕课字幕</button>`;
   const el = id => ui.getElementById(id);
   const panel = el('panel');
@@ -491,7 +510,9 @@
   }
   let elapsedTimer;
   function startMonitor() {
-    el('feed').replaceChildren();
+    el('queue').replaceChildren();
+    el('inspection').replaceChildren();
+    setPhase('正在处理翻译队列');
     el('reopen').hidden = false;
     const started = performance.now();
     function tick() {
@@ -502,29 +523,49 @@
     elapsedTimer = setInterval(tick, 1000);
     monitor.showModal();
   }
-  function clearOutput() {
-    el('thought').replaceChildren();
-    el('answer').replaceChildren();
+  function createTask(lesson, index) {
+    const detail = el('task-detail').content.firstElementChild.cloneNode(true);
+    const find = name => detail.querySelector('.' + name);
+    const button = document.createElement('button');
+    const title = document.createElement('span');
+    const stage = document.createElement('small');
+    title.textContent = (index + 1) + '. ' + lesson.title;
+    stage.textContent = '排队中';
+    button.append(title, stage);
+    find('job-title').textContent = lesson.chapterName + ' · ' + lesson.title;
+    find('job-stage').textContent = stage.textContent;
+    el('queue').append(button);
+    button.onclick = () => {
+      el('queue').querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed', 'false');
+      button.setAttribute('aria-pressed', 'true');
+      el('inspection').replaceChildren(detail);
+    };
+    button.setAttribute('aria-pressed', 'false');
+    if (index === 0) button.click();
+    const phaseText = find('job-stage');
+    return {
+      answer: find('answer'), thought: find('thought'), batch: find('batch'), feed: find('feed'),
+      phase(value, error = false) {
+        if (phaseText.textContent === value) return;
+        phaseText.textContent = value;
+        stage.textContent = error ? '失败 · 查看原因' : value;
+        button.toggleAttribute('data-failed', error);
+      }
+    };
   }
-  function appendOutput(id, text) {
-    const pane = el(id);
-    setPhase(id === 'thought' ? '正在接收模型思考' : '正在生成译文');
+
+  function appendOutput(task, id, text) {
+    const pane = task[id];
+    task.phase(id === 'thought' ? '正在接收模型思考' : '正在生成译文');
     const follow = pane.scrollHeight - pane.clientHeight - pane.scrollTop < 24;
     if (!pane.firstChild) pane.append(document.createTextNode(''));
     pane.firstChild.appendData(text);
     if (follow) pane.scrollTop = pane.scrollHeight;
   }
 
-  function appendPreview(parent, node) {
-    const feed = el('feed');
-    const follow = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
-    parent.append(node);
-    if (follow) feed.scrollTop = feed.scrollHeight;
-  }
-
-  function previewBatch() {
+  function previewBatch(feed) {
     const group = document.createElement('div');
-    el('feed').append(group);
+    feed.append(group);
     return {
       append([en, zh]) {
         const pair = document.createElement('div');
@@ -535,13 +576,43 @@
           p.textContent = text;
           pair.append(p);
         }
-        appendPreview(group, pair);
+        const follow = feed.scrollHeight - feed.clientHeight - feed.scrollTop < 24;
+        group.append(pair);
+        if (follow) feed.scrollTop = feed.scrollHeight;
       },
       remove() { group.remove(); }
     };
   }
   let chapters = [], loadedTerm = 0, busy = false;
   const settings = GM_getValue('translator', {});
+  const parallel = el('parallel');
+  for (let i = 1; i <= 8; i++) parallel.add(new Option(i + ' 节', String(i)));
+  const savedLimit = GM_getValue('concurrency', 2);
+  parallel.value = Number.isInteger(savedLimit) && savedLimit >= 1 && savedLimit <= 8 ? String(savedLimit) : '2';
+  parallel.onchange = () => GM_setValue('concurrency', Number(parallel.value));
+
+  const installURL = 'https://raw.githubusercontent.com/x2146/mooc-subtitles/main/mooc-subtitles.user.js';
+  const version = GM_info.script.version;
+  el('version').textContent = 'v' + version;
+  el('install').href = installURL;
+  el('check-update').onclick = async () => {
+    const button = el('check-update'), label = el('update-status');
+    button.disabled = true;
+    el('install').hidden = true;
+    label.textContent = '正在检查…';
+    try {
+      const source = await remote(installURL, {nocache: true});
+      const header = source.split('// ==/UserScript==')[0];
+      const latest = header.match(/^\/\/\s*@version\s+(\d+\.\d+\.\d+)\s*$/m)?.[1];
+      if (!latest || !source.startsWith('// ==UserScript==')) throw Error('未读取到版本信息。');
+      const current = version.split('.').map(Number);
+      const difference = latest.split('.').map((n, i) => Number(n) - current[i]).find(n => n !== 0);
+      el('install').hidden = !(difference > 0);
+      label.textContent = difference > 0 ? '发现 v' + latest : '已是最新版本';
+    } catch (error) { label.textContent = '检查失败 · ' + error.message; }
+    finally { button.disabled = false; }
+  };
+
   el('url').value = settings.url || '';
   el('model').value = settings.model || '';
   el('key').value = settings.key || '';
@@ -561,6 +632,9 @@
   }
   const chapter = () => chapters.find(c => String(c.id) === el('chapter').value);
   function showLessons() {
+    const multi = el('chapter').value === 'multi';
+    el('checklist').hidden = !multi;
+    el('lesson-field').hidden = multi;
     const lessons = chapter()?.videos || [];
     el('lesson').replaceChildren(new Option('整个单元（' + lessons.length + ' 节）', 'all'),
       ...lessons.map(l => new Option(l.title, String(l.unit))));
@@ -573,15 +647,28 @@
     chapters = fresh;
     loadedTerm = term;
     el('chapter').replaceChildren(...chapters.map(c => new Option(c.name, String(c.id))));
+    el('chapter').add(new Option('多章选择…', 'multi'));
+    el('checklist').replaceChildren(...chapters.map(c => {
+      const label = document.createElement('label'), input = document.createElement('input');
+      input.type = 'checkbox';
+      input.value = String(c.id);
+      label.append(input, c.name + '（' + c.videos.length + ' 节）');
+      return label;
+    }));
     const current = new URL(location.href).searchParams.get('chapterId');
     if (chapters.some(c => String(c.id) === current)) el('chapter').value = current;
     showLessons();
     status('');
   }
   async function run(bilingual) {
-    if (termId() !== loadedTerm || !chapter()) { await load(); return; }
-    const selected = chapter(), unit = el('lesson').value;
-    const lessons = selected.videos.filter(l => unit === 'all' || String(l.unit) === unit);
+    if (termId() !== loadedTerm || !chapters.length) { await load(); return; }
+    const multi = el('chapter').value === 'multi';
+    const checked = new Set(Array.from(el('checklist').querySelectorAll(':checked'), input => input.value));
+    const selected = multi ? chapters.filter(c => checked.has(String(c.id))) : [chapter()];
+    if (!selected.length) throw Error('请至少勾选一个章节。');
+    const unit = multi ? 'all' : el('lesson').value;
+    const lessons = selected.flatMap(c => c.videos.filter(l => unit === 'all' || String(l.unit) === unit)
+      .map(l => ({...l, chapterName: c.name, chapterId: c.id})));
     let llm;
     if (bilingual) {
       try { llm = config(); }
@@ -589,28 +676,47 @@
       el('settings').open = false;
       startMonitor();
     }
-    const sections = [];
-    for (const [index, lesson] of lessons.entries()) {
+    const tasks = bilingual ? lessons.map(createTask) : [];
+    const sections = new Array(lessons.length);
+    const failures = [];
+    let next = 0, active = 0, complete = 0;
+    function totals() {
+      const summary = '完成 ' + complete + ' / ' + lessons.length + ' · 处理中 ' + active +
+        ' · 排队 ' + (lessons.length - next) + ' · 失败 ' + failures.length;
       if (bilingual) {
-        clearOutput();
-        el('context').textContent = '第 ' + (index + 1) + ' / ' + lessons.length + ' 节 · ' + lesson.title;
-        el('batch').textContent = '';
-        setPhase('正在读取英文字幕');
-      } else status('正在读取 ' + lesson.title);
-      try {
-        const {cues} = await english(lesson);
-        if (bilingual) {
-          const title = document.createElement('h4');
-          title.textContent = lesson.title;
-          appendPreview(el('feed'), title);
+        el('totals').textContent = summary;
+        el('overall').max = lessons.length;
+        el('overall').value = complete + failures.length;
+      }
+      status(summary);
+    }
+    async function worker() {
+      while (next < lessons.length) {
+        const index = next++, lesson = lessons[index], task = tasks[index];
+        active++;
+        totals();
+        try {
+          task?.phase('正在读取英文字幕');
+          const {cues} = await english(lesson);
+          const body = bilingual ? await translate(lesson, cues, llm, task) : cues.join(' ');
+          const firstInChapter = index === 0 || lesson.chapterId !== lessons[index - 1].chapterId;
+          const heading = multi && firstInChapter ? lesson.chapterName + '\n\n' : '';
+          sections[index] = heading + lesson.title + '\n\n' + body;
+          complete++;
+          task?.phase('已完成');
+        } catch (error) {
+          failures.push(lesson.title + '：' + error.message);
+          task?.phase(error.message, true);
+        } finally {
+          active--;
+          totals();
         }
-        const body = bilingual ? await translate(lesson, cues, llm) : cues.join(' ');
-        sections.push(lesson.title + '\n\n' + body);
-      } catch (error) {
-        throw Error(lesson.title + '：' + error.message);
       }
     }
-    const name = unit === 'all' ? selected.name : lessons[0].title;
+    await Promise.all(Array.from({length: Math.min(Number(parallel.value), lessons.length)}, worker));
+    if (failures.length) throw Error(failures.length + ' 节失败 · ' + failures[0]);
+    const name = selected.length > 1 ? selected[0].name + ' 等 ' + selected.length + ' 章'
+      : unit === 'all' ? selected[0].name : lessons[0].title;
     if (bilingual) setPhase('正在导出 TXT');
     download(name + (bilingual ? ' 中英逐句对照' : ' 英文原文'), sections.join('\n\n\n'));
     const result = '已导出 ' + sections.length + ' 节课。';
@@ -620,7 +726,7 @@
   async function action(task) {
     if (busy) return;
     busy = true;
-    const controls = panel.querySelectorAll('button:not(#reopen),select,input');
+    const controls = panel.querySelectorAll('button:not(#reopen):not(#check-update),select,input');
     controls.forEach(control => { control.disabled = true; });
     try { await task(); }
     catch (error) { status(error.message || '操作失败，请重试。', true); }
