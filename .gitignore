@@ -1,0 +1,11 @@
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+*.srt
+*.vtt
+*.har
+*.log
+exports/
+node_modules/
