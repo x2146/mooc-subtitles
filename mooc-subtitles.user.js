@@ -1,7 +1,10 @@
 // ==UserScript==
 // @name         中国大学MOOC · 中英字幕导出
 // @namespace    local.icourse.subtitles
-// @version      1.0.0
+// @version      1.0.1
+// @homepageURL  https://github.com/x2146/mooc-subtitles
+// @updateURL    https://raw.githubusercontent.com/x2146/mooc-subtitles/main/mooc-subtitles.user.js
+// @downloadURL  https://raw.githubusercontent.com/x2146/mooc-subtitles/main/mooc-subtitles.user.js
 // @description  按章或按课提取英文字幕，使用自选模型翻译并导出中英逐句对照 TXT。
 // @match        https://www.icourse163.org/mooc/learn/*
 // @match        https://www.icourse163.org/learn/*
